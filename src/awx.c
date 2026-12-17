@@ -51,7 +51,17 @@ static int K2 = 16, SAMP = 8, PATCH = 1, RESCUE = 3;
 #define ALTMAX 64
 #endif
 typedef struct { uint64_t off; uint16_t len; } Read;
-typedef struct __attribute__((packed)) { uint64_t km; uint32_t r; uint16_t o; } Ent;      /* 14 bytes: there are about 18 per read */
+#define PB 24                                     /* the index is entered through a table of the K-mers' first 12 bases */
+#define REM_BITS (2 * K - PB)
+#define REM_MASK ((1ULL << REM_BITS) - 1ULL)
+typedef struct __attribute__((packed)) { uint32_t km_hi; uint32_t r; uint16_t km_lo_o; } Ent;   /* 10 bytes: bucket-relative 38-bit K-mer remainder + 10-bit offset */
+typedef struct __attribute__((packed)) { uint64_t km; uint32_t r; uint16_t o; } Ent2;           /* 14 bytes: tip index when nr <= 12M */
+static inline uint64_t ent_rem(const Ent *e) { return ((uint64_t)e->km_hi << 6) | (uint64_t)(e->km_lo_o >> 10); }
+static inline int ent_o(const Ent *e) { return (int)(e->km_lo_o & 0x3FFu); }
+static inline Ent ent_make(uint64_t km, uint32_t r, int o) {
+    uint64_t rem = km & REM_MASK;
+    return (Ent){ (uint32_t)(rem >> 6), r, (uint16_t)(((rem & 0x3Fu) << 10) | ((unsigned)o & 0x3FFu)) };
+}
 typedef struct { uint32_t r; int32_t d; uint8_t s; uint8_t nt; int32_t skip; } Act;   /* awxq: nt = variant places passed with another version; skip = no say before this path position */
 typedef struct { uint32_t k; int32_t d; } PE;         /* a read placed on a path: k = ((read + 1) << 1) | strand, 0 = free; d = its diagonal */
 typedef struct {
@@ -64,9 +74,13 @@ typedef struct {
     char why[48];
 } St;
 static uint8_t *rs; static Read *rd; static uint32_t nr = 0;
+static inline uint8_t rs_get(size_t idx) { return (uint8_t)((rs[idx >> 1] >> ((idx & 1) << 2)) & 0x0Fu); }
+static inline void rs_append(size_t idx, uint8_t v) {
+    if (idx & 1) rs[idx >> 1] |= (uint8_t)((v & 0x0Fu) << 4);
+    else rs[idx >> 1] = (uint8_t)(v & 0x0Fu);
+}
 static Ent *ix; static size_t nix = 0;
-static Ent *ix2; static size_t nix2 = 0;
-#define PB 24                                     /* the index is entered through a table of the K-mers' first 12 bases */
+static Ent2 *ix2; static size_t nix2 = 0;
 static uint32_t *pt, *pt2;
 static int8_t code[256];
 /* what belongs to the gene end being extended: one per thread */
@@ -75,11 +89,22 @@ static __thread uint64_t work = 0, n_verify = 0, n_hot = 0, n_clone = 0;
 #define MAXHIT 20000
 #define WORKMAX 12000000000ULL                       /* positions before EX0 are the seed gene: differences tolerated */
 static inline uint64_t mix(uint64_t x) { x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33; return x; }
-static int cmp_ent(const void *a, const void *b) { const Ent *x = a, *y = b; if (x->km != y->km) return x->km < y->km ? -1 : 1; if (x->r != y->r) return x->r < y->r ? -1 : 1; return (int)x->o - (int)y->o; }
-static long find(uint64_t km) {                     /* the first index entry with this K-mer, or -1 */
-    size_t lo = pt[km >> (2 * K - PB)], hi = pt[(km >> (2 * K - PB)) + 1];
-    while (lo < hi) { size_t mid = (lo + hi) / 2; if (ix[mid].km < km) lo = mid + 1; else hi = mid; }
-    return lo < pt[(km >> (2 * K - PB)) + 1] && ix[lo].km == km ? (long)lo : -1;
+static int cmp_ent(const void *a, const void *b) {
+    const Ent *x = a, *y = b;
+    if (x->km_hi != y->km_hi) return x->km_hi < y->km_hi ? -1 : 1;
+    uint16_t xl = x->km_lo_o >> 10, yl = y->km_lo_o >> 10;
+    if (xl != yl) return xl < yl ? -1 : 1;
+    if (x->r != y->r) return x->r < y->r ? -1 : 1;
+    return (int)(x->km_lo_o & 0x3FFu) - (int)(y->km_lo_o & 0x3FFu);
+}
+static int cmp_ent2(const void *a, const void *b) { const Ent2 *x = a, *y = b; if (x->km != y->km) return x->km < y->km ? -1 : 1; if (x->r != y->r) return x->r < y->r ? -1 : 1; return (int)x->o - (int)y->o; }
+static long find(uint64_t km, size_t *end_out) {     /* the first index entry with this K-mer, or -1 */
+    size_t bkt = (size_t)(km >> REM_BITS);
+    size_t lo = pt[bkt], bkt_end = pt[bkt + 1], hi = bkt_end;
+    uint64_t rem = km & REM_MASK;
+    *end_out = bkt_end;
+    while (lo < hi) { size_t mid = lo + ((hi - lo) >> 1); if (ent_rem(&ix[mid]) < rem) lo = mid + 1; else hi = mid; }
+    return lo < bkt_end && ent_rem(&ix[lo]) == rem ? (long)lo : -1;
 }
 static long find2(uint64_t km) {                    /* the first K2-mer tip-index entry, or -1 */
     if (!pt2) return -1;
@@ -89,7 +114,7 @@ static long find2(uint64_t km) {                    /* the first K2-mer tip-inde
 }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static inline uint8_t rb(uint32_t r, int s, int i) {      /* base i of read r in orientation s; bit 3 = low quality */
-    const Read *R = &rd[r]; uint8_t c = s ? rs[R->off + R->len - 1 - i] : rs[R->off + i]; uint8_t b = c & 7;
+    const Read *R = &rd[r]; uint8_t c = rs_get(s ? R->off + R->len - 1 - (size_t)i : R->off + (size_t)i); uint8_t b = c & 7;
     if (s && b < 4) b = 3 - b;
     return b | (c & 8);
 }
@@ -161,10 +186,12 @@ static void discover(St *s) {                            /* reads that carry the
     uint64_t km = 0, rc = 0;
     for (int i = 0; i < K; i++) { uint8_t b = s->P[s->len - K + i]; if (b > 3) return; km = (km << 2) | b; rc = (rc >> 2) | ((uint64_t)(3 - b) << (2 * (K - 1))); }
     for (int o2 = 0; o2 < 2; o2++) {
-        long p = find(o2 ? rc : km); if (p < 0) continue;
-        { size_t e = (size_t)p + MAXHIT; if (e < nix && ix[e].km == (o2 ? rc : km)) { n_hot++; continue; } }   /* a K-mer in more than MAXHIT reads says nothing */
-        for (size_t j = (size_t)p; j < nix && ix[j].km == (o2 ? rc : km); j++) {
-            uint32_t r = ix[j].r; int L = rd[r].len, o = o2 ? L - K - ix[j].o : ix[j].o, d = (s->len - K) - o;
+        uint64_t qk = o2 ? rc : km, qrem = qk & REM_MASK;
+        size_t hi = 0;
+        long p = find(qk, &hi); if (p < 0) continue;
+        { size_t e = (size_t)p + MAXHIT; if (e < hi && ent_rem(&ix[e]) == qrem) { n_hot++; continue; } }   /* a K-mer in more than MAXHIT reads says nothing */
+        for (size_t j = (size_t)p; j < hi && ent_rem(&ix[j]) == qrem; j++) {
+            uint32_t r = ix[j].r; int L = rd[r].len, io = ent_o(&ix[j]), o = o2 ? L - K - io : io, d = (s->len - K) - o;
             { const PE *e = pm_find(s, r); if (e && (int)(e->k & 1) == o2 && e->d == d) continue; }
             int where = 0, ntol = 0, v = verify(s, r, o2, d, &where, &ntol); n_verify++; work += 60;
             if (v == 1) act_add(s, r, o2, d, ntol);
@@ -288,15 +315,16 @@ static int rescue_stall(St *s) {
                 }
                 if (bad) continue;
                 for (int sd_br = 0; sd_br < 2 && !added; sd_br++) {
-                    uint64_t qk = sd_br ? rc : km;
-                    long p = find(qk);
+                    uint64_t qk = sd_br ? rc : km, qrem = qk & REM_MASK;
+                    size_t hi = 0;
+                    long p = find(qk, &hi);
                     if (p < 0) continue;
-                    if ((size_t)p + 32 < nix && ix[p + 32].km == qk) continue;
-                    for (size_t j = (size_t)p; j < nix && ix[j].km == qk && !added; j++) {
+                    if ((size_t)p + 32 < hi && ent_rem(&ix[p + 32]) == qrem) continue;
+                    for (size_t j = (size_t)p; j < hi && ent_rem(&ix[j]) == qrem && !added; j++) {
                         uint32_t r_br = ix[j].r;
                         if (r_br == m || r_br == r) continue;
-                        int L_br = rd[r_br].len;
-                        int o_br = sd_br ? L_br - K - ix[j].o : ix[j].o;
+                        int L_br = rd[r_br].len, io_br = ent_o(&ix[j]);
+                        int o_br = sd_br ? L_br - K - io_br : io_br;
                         int delta = o_br - o_m;     /* r_br starts `delta` bp upstream of m */
                         if (delta < 6 || delta > L_br - 35) continue;
                         /* verify r_br <-> m overlap (>=35 bp, <=1 mismatch) */
@@ -352,13 +380,14 @@ static int rescue_stall(St *s) {
             }
             if (bad) continue;
             for (int o2 = 0; o2 < 2; o2++) {
-                uint64_t qk = o2 ? rc : km;
-                long p = find(qk);
+                uint64_t qk = o2 ? rc : km, qrem = qk & REM_MASK;
+                size_t hi = 0;
+                long p = find(qk, &hi);
                 if (p < 0) continue;
-                if ((size_t)p + 48 < nix && ix[p + 48].km == qk) continue;
-                for (size_t j = (size_t)p; j < nix && ix[j].km == qk; j++) {
-                    uint32_t r = ix[j].r; int L = rd[r].len;
-                    int o = o2 ? L - K - ix[j].o : ix[j].o;
+                if ((size_t)p + 48 < hi && ent_rem(&ix[p + 48]) == qrem) continue;
+                for (size_t j = (size_t)p; j < hi && ent_rem(&ix[j]) == qrem; j++) {
+                    uint32_t r = ix[j].r; int L = rd[r].len, io = ent_o(&ix[j]);
+                    int o = o2 ? L - K - io : io;
                     int d = p0 - o, ov = s->len - d;
                     if (ov < 35 || d + L < s->len + 10) continue;
                     const PE *e = pm_find(s, r);
@@ -731,6 +760,7 @@ static void *worker(void *arg) {
 }
 static size_t sort_next = 0, sort_tot = (size_t)1 << PB;
 static Ent *sort_ix = NULL;
+static Ent2 *sort_ix2 = NULL;
 static uint32_t *sort_pt = NULL;
 static void *sort_worker(void *arg) {
     (void)arg;
@@ -744,9 +774,29 @@ static void *sort_worker(void *arg) {
             if (b - a < 2) continue;
             if (b - a > 32) { qsort(sort_ix + a, b - a, sizeof(Ent), cmp_ent); continue; }
             for (size_t i = a + 1; i < b; i++) {            /* few entries: insertion keeps the order of read and offset among equal K-mers */
-                Ent e = sort_ix[i]; size_t j = i;
-                while (j > a && sort_ix[j - 1].km > e.km) { sort_ix[j] = sort_ix[j - 1]; j--; }
+                Ent e = sort_ix[i]; uint64_t er = ent_rem(&e); size_t j = i;
+                while (j > a && ent_rem(&sort_ix[j - 1]) > er) { sort_ix[j] = sort_ix[j - 1]; j--; }
                 sort_ix[j] = e;
+            }
+        }
+    }
+    return NULL;
+}
+static void *sort_worker2(void *arg) {
+    (void)arg;
+    const size_t CHUNK = 1 << 14, TOT = sort_tot;
+    for (;;) {
+        size_t p0 = __sync_fetch_and_add(&sort_next, CHUNK);
+        if (p0 >= TOT) break;
+        size_t p1 = p0 + CHUNK < TOT ? p0 + CHUNK : TOT;
+        for (size_t p = p0; p < p1; p++) {
+            size_t a = sort_pt[p], b = sort_pt[p + 1];
+            if (b - a < 2) continue;
+            if (b - a > 32) { qsort(sort_ix2 + a, b - a, sizeof(Ent2), cmp_ent2); continue; }
+            for (size_t i = a + 1; i < b; i++) {
+                Ent2 e = sort_ix2[i]; size_t j = i;
+                while (j > a && sort_ix2[j - 1].km > e.km) { sort_ix2[j] = sort_ix2[j - 1]; j--; }
+                sort_ix2[j] = e;
             }
         }
     }
@@ -776,7 +826,7 @@ int main(int argc, char **argv) {
     }
     if (K2 < 14) K2 = 14;
     if (K2 > 24) K2 = 24;
-    if (SAMP != 1 && SAMP != 2 && SAMP != 4 && SAMP != 8) SAMP = 8;
+    if (SAMP != 1 && SAMP != 2 && SAMP != 4 && SAMP != 8 && SAMP != 16 && SAMP != 32) SAMP = 8;
     if (argc - optind != 3 || maxc < 1 || flank_target < 30) {
         fprintf(stderr, "awx %s\nusage: awx [-c 16] [-D 10000] [-r 0,300] [-t 1] [-P 1] [-Q 4] seeds.fa out_prefix reads.tsv   (reads.tsv: - for standard input; -P 0 -Q 0: the proposer of 0.3.0)\n", AWX_VERSION);
         return 1;
@@ -786,8 +836,8 @@ int main(int argc, char **argv) {
     memset(code, 4, sizeof code); code['A'] = code['a'] = 0; code['C'] = code['c'] = 1; code['G'] = code['g'] = 2; code['T'] = code['t'] = 3;
     FILE *fr = strcmp(reads, "-") ? fopen(reads, "r") : stdin; if (!fr) { fprintf(stderr, "awx: cannot open %s: ", reads); perror(NULL); return 1; }
     double t_start = now();
-    /* the reads */
-    size_t caps = 1 << 24, ns = 0, capr = 1 << 16; rs = malloc(caps); rd = malloc(capr * sizeof(Read));
+    /* the reads (4-bit packed: 2 bases per byte) */
+    size_t caps = 1 << 23, ns = 0, capr = 1 << 16; rs = malloc(caps); rd = malloc(capr * sizeof(Read));
     char *line = NULL; size_t cap = 0; ssize_t n; long prevpair = -1; int prevmate = -1;
     while ((n = getline(&line, &cap, fr)) > 0) {
         char *p = line; long pair = strtol(p, &p, 10); int mate = (int)strtol(p + 1, &p, 10) - 1; char *seq = p + 1;
@@ -796,13 +846,17 @@ int main(int argc, char **argv) {
         /* mates must sit at indices 2i, 2i+1: a read without its mate gets an empty partner */
         if (mate == 0 || pair != prevpair || prevmate != 0) { if (nr & 1) { if (nr == capr) { capr *= 2; rd = realloc(rd, capr * sizeof(Read)); } rd[nr++] = (Read){ ns, 0 }; } }
         if (mate == 1 && (pair != prevpair || prevmate != 0)) { if (nr == capr) { capr *= 2; rd = realloc(rd, capr * sizeof(Read)); } rd[nr++] = (Read){ ns, 0 }; }
-        if (ns + L + 1 > caps) { while (ns + L + 1 > caps) caps *= 2; rs = realloc(rs, caps); }
+        size_t need_rs = ((ns + (size_t)L + 3) >> 1);
+        if (need_rs > caps) { while (need_rs > caps) caps *= 2; rs = realloc(rs, caps); }
         if (nr == capr) { capr *= 2; rd = realloc(rd, capr * sizeof(Read)); }
         int ql = 0; if (qual) while (qual[ql] && qual[ql] != '\n' && qual[ql] != '\t') ql++;
-        for (int i = 0; i < L; i++) rs[ns + i] = (uint8_t)code[(unsigned char)seq[i]] | ((qual && ql >= L && qual[i] < 33 + QMIN) ? 8 : 0);
-        rd[nr++] = (Read){ ns, (uint16_t)L }; ns += L; prevpair = pair; prevmate = mate;
+        for (int i = 0; i < L; i++) rs_append(ns + (size_t)i, (uint8_t)code[(unsigned char)seq[i]] | ((qual && ql >= L && (unsigned char)qual[i] < 33 + QMIN) ? 8 : 0));
+        rd[nr++] = (Read){ ns, (uint16_t)L }; ns += (size_t)L; prevpair = pair; prevmate = mate;
     }
     if (nr & 1) { if (nr == capr) { capr *= 2; rd = realloc(rd, capr * sizeof(Read)); } rd[nr++] = (Read){ ns, 0 }; }
+    /* shrink rs and rd to exact size before allocating the K-mer index */
+    { uint8_t *rs_fit = realloc(rs, ((ns + 3) >> 1) ? ((ns + 3) >> 1) : 1); if (rs_fit) rs = rs_fit; }
+    { Read *rd_fit = realloc(rd, (nr ? (size_t)nr : 1) * sizeof(Read)); if (rd_fit) rd = rd_fit; }
     /* index: K-mers at every SAMP-th offset of every read, and the last one */
     double t_load = now();
     /* in two goes over the reads: how many entries each first-12-bases bucket gets, then each entry into its bucket. Within a
@@ -813,14 +867,14 @@ int main(int argc, char **argv) {
     for (int go = 0; go < 2; go++) {
         for (uint32_t r = 0; r < nr; r++) {
             int L = rd[r].len; if (L < K) continue;
-            const uint8_t *rp = rs + rd[r].off;
+            size_t roff = rd[r].off;
             uint64_t km = 0; int valid = 0;
             for (int p = 0; p < L; p++) {
-                uint8_t b = rp[p] & 7;
+                uint8_t b = rs_get(roff + (size_t)p) & 7;
                 if (b > 3) { valid = 0; km = 0; } else { km = ((km << 2) | b) & kmask; valid++; }
                 int o = p - (K - 1);
                 if (o >= 0 && ((o & (SAMP - 1)) == 0 || o == L - K) && valid >= K) {
-                    if (go) ix[pt[(km >> (2 * K - PB)) + 1]++] = (Ent){ km, r, (uint16_t)o };
+                    if (go) ix[pt[(km >> (2 * K - PB)) + 1]++] = ent_make(km, r, o);
                     else { pt[(km >> (2 * K - PB)) + 2]++; nix++; }
                 }
             }
@@ -829,7 +883,7 @@ int main(int argc, char **argv) {
         if (nix >= 0xFFFFFFF0ULL) { fprintf(stderr, "awx: too many reads for one index\n"); return 2; }
         for (size_t p = 0; p < ((size_t)1 << PB); p++) pt[p + 2] += pt[p + 1];      /* pt[p + 1]: where bucket p begins; it runs on as the bucket fills */
         ix = malloc((nix + 1) * sizeof(Ent));
-        if (!ix) { fprintf(stderr, "awx: out of memory (the reads near the genes and their index need about %.1f GB)\n", (ns + nix * sizeof(Ent) + (double)nr * sizeof(Read)) / 1073741824.0); return 2; }
+        if (!ix) { fprintf(stderr, "awx: out of memory (the reads near the genes and their index need about %.1f GB)\n", (((ns + 3) >> 1) + nix * sizeof(Ent) + (double)nr * sizeof(Read)) / 1073741824.0); return 2; }
     }
     /* now pt[p] is where bucket p begins and pt[p + 1] where it ends: independent buckets, sorted across threads */
     if (nt < 1) nt = 1; if (nt > 64) nt = 64;
@@ -848,17 +902,17 @@ int main(int argc, char **argv) {
         for (int go = 0; go < 2; go++) {
             for (uint32_t r = 0; r < nr; r++) {
                 int L = rd[r].len; if (L < K2) continue;
-                const uint8_t *rp = rs + rd[r].off;
+                size_t roff = rd[r].off;
                 uint64_t km = 0; int valid = 0;
                 for (int p = 0; p < L; p++) {
-                    uint8_t b = rp[p] & 7;
+                    uint8_t b = rs_get(roff + (size_t)p) & 7;
                     if (b > 3) { valid = 0; km = 0; } else { km = ((km << 2) | b) & kmask2; valid++; }
                     int o = p - (K2 - 1);
                     if (o >= 0 && valid >= K2) {
                         int tip_f = (o <= tip_lim && (o & tip_mask) == 0);
                         int tip_r = (L - K2 - o <= tip_lim && ((L - K2 - o) & tip_mask) == 0);
                         if (tip_f || tip_r) {
-                            if (go) ix2[pt2[(km >> (2 * K2 - PB2)) + 1]++] = (Ent){ km, r, (uint16_t)o };
+                            if (go) ix2[pt2[(km >> (2 * K2 - PB2)) + 1]++] = (Ent2){ km, r, (uint16_t)o };
                             else { pt2[(km >> (2 * K2 - PB2)) + 2]++; nix2++; }
                         }
                     }
@@ -867,15 +921,15 @@ int main(int argc, char **argv) {
             if (go) break;
             if (nix2 >= 0xFFFFFFF0ULL) { free(pt2); pt2 = NULL; nix2 = 0; break; }
             for (size_t p = 0; p < ((size_t)1 << PB2); p++) pt2[p + 2] += pt2[p + 1];
-            ix2 = malloc((nix2 + 1) * sizeof(Ent));
+            ix2 = malloc((nix2 + 1) * sizeof(Ent2));
             if (!ix2) { fprintf(stderr, "awx: out of memory (tip index)\n"); return 2; }
         }
         if (ix2) {
-            sort_next = 0; sort_tot = (size_t)1 << PB2; sort_ix = ix2; sort_pt = pt2;
-            if (nt == 1) sort_worker(NULL);
+            sort_next = 0; sort_tot = (size_t)1 << PB2; sort_ix2 = ix2; sort_pt = pt2;
+            if (nt == 1) sort_worker2(NULL);
             else {
                 pthread_t sth[64];
-                for (int i = 0; i < nt; i++) if (pthread_create(&sth[i], NULL, sort_worker, NULL)) { perror("awx: cannot start a thread"); return 1; }
+                for (int i = 0; i < nt; i++) if (pthread_create(&sth[i], NULL, sort_worker2, NULL)) { perror("awx: cannot start a thread"); return 1; }
                 for (int i = 0; i < nt; i++) pthread_join(sth[i], NULL);
             }
         }

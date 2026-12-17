@@ -80,9 +80,10 @@ static inline int arr_used(int quick, int j) {
     return (j >= 1 && j <= 3) || j == 6 || j == 7 || (j >= 14 && j <= 19);
 }
 
-/* Step 1 (shared across strict and tolerant): probe 21-mer hits directly on packed read `b`, and if any hit is found,
+/* Step 1 (shared across strict and tolerant): probe 21-mer hits directly on 4-bit packed read at `roff`, and if any hit is found,
    unpack forward/reverse read buffers once and extract mismatches `mm[]` and exact stretches for every placement. */
-static int seed_read(const uint8_t *b, int L, BaseHit *bh, int *mm_pool, int *any_out) {
+static inline uint8_t rs_get(size_t idx);
+static int seed_read(size_t roff, int L, BaseHit *bh, int *mm_pool, int *any_out) {
     int np = 0, offs[128], no = 0;
     for (int o = 0; o + K <= L && no < 126; o += 11) offs[no++] = o;
     if (no && offs[no - 1] != L - K) offs[no++] = L - K;
@@ -91,9 +92,9 @@ static int seed_read(const uint8_t *b, int L, BaseHit *bh, int *mm_pool, int *an
             int off = offs[oi];
             uint64_t km = 0; int bad = 0;
             if (!st) {
-                for (int i = 0; i < K; i++) { uint8_t x = b[off + i] & 7; if (x > 3) { bad = 1; break; } km = (km << 2) | x; }
+                for (int i = 0; i < K; i++) { uint8_t x = rs_get(roff + (size_t)(off + i)) & 7; if (x > 3) { bad = 1; break; } km = (km << 2) | x; }
             } else {
-                for (int i = 0; i < K; i++) { uint8_t x = b[L - 1 - (off + i)] & 7; if (x > 3) { bad = 1; break; } km = (km << 2) | (3 - x); }
+                for (int i = 0; i < K; i++) { uint8_t x = rs_get(roff + (size_t)(L - 1 - (off + i))) & 7; if (x > 3) { bad = 1; break; } km = (km << 2) | (3 - x); }
             }
             if (bad) continue;
             long p = find(km); if (p < 0) continue;
@@ -107,7 +108,8 @@ static int seed_read(const uint8_t *b, int L, BaseHit *bh, int *mm_pool, int *an
     *any_out = 0;
     if (!np) return 0;
     for (int i = 0; i < L; i++) {
-        uint8_t fb = b[i] & 7, fq = (b[i] & 8) ? 33 : 70;
+        uint8_t raw = rs_get(roff + (size_t)i);
+        uint8_t fb = raw & 7, fq = (raw & 8) ? 33 : 70;
         t_fs[i] = fb; t_q[i] = fq;
     }
     for (int i = 0; i < L; i++) {
@@ -488,9 +490,14 @@ static int mode_finish(VMode *M, const char *outp, int jobno) {
     return 0;
 }
 
-/* ---------- the reads, held in memory once; the genes, each by one thread ---------- */
-typedef struct { uint64_t off; long pair; uint16_t len; uint8_t mate; } RRec;
+/* ---------- the reads, held in memory once (4-bit packed: base + lowQ bit); the genes, each by one thread ---------- */
+typedef struct __attribute__((packed)) { uint64_t off; int64_t pair; uint16_t len; uint8_t mate; } RRec;
 static uint8_t *RS; static RRec *RR; static size_t NRR = 0;
+static inline uint8_t rs_get(size_t idx) { return (uint8_t)((RS[idx >> 1] >> ((idx & 1) << 2)) & 0x0Fu); }
+static inline void rs_append(size_t idx, uint8_t v) {
+    if (idx & 1) RS[idx >> 1] |= (uint8_t)((v & 0x0Fu) << 4);
+    else RS[idx >> 1] = (uint8_t)(v & 0x0Fu);
+}
 typedef struct { char *cfa, *outp, *outp2; } Job;
 static Job *jobs; static int njobs = 0, next_job = 0, failed = 0, dual_mode = 0;
 static pthread_mutex_t jm = PTHREAD_MUTEX_INITIALIZER;
@@ -562,7 +569,7 @@ static int one_gene(const Job *J, int jobno) {
         }
         if (!more) break;
         int any = 0;
-        int np = seed_read(RS + RR[ri].off, L, bh, mm_pool, &any);
+        int np = seed_read(RR[ri].off, L, bh, mm_pool, &any);
         np1[mate] = np;
         if (np) eval_mode(&M1, L, bh, np, mm_pool, any, pl1[mate]);
         if (dual_mode) {
@@ -640,22 +647,25 @@ int main(int argc, char **argv) {
     }
     const char *reads = argv[optind + 1];
     FILE *fr = strcmp(reads, "-") ? fopen(reads, "r") : stdin; if (!fr) { fprintf(stderr, "awv: cannot open %s: ", reads); perror(NULL); return 1; }
-    size_t caps = 1 << 24, ns = 0, capr = 1 << 16; RS = malloc(caps); RR = malloc(capr * sizeof(RRec));
+    size_t caps = 1 << 23, ns = 0, capr = 1 << 16; RS = malloc(caps); RR = malloc(capr * sizeof(RRec));
     while ((n = getline(&line, &cap, fr)) > 0) {
         char *p = line; long pair = strtol(p, &p, 10); int mate = (int)strtol(p + 1, &p, 10) - 1; char *seq = p + 1;
         char *t1 = strchr(seq, '\t'); if (!t1) continue; int L = (int)(t1 - seq);
         char *t2 = strchr(t1 + 1, '\t'); char *qual = t2 ? t2 + 1 : NULL;
         if (mate < 0 || mate > 1) continue;
         if (L > 1000) L = 1000;
-        if (ns + (size_t)L + 1 > caps) { while (ns + (size_t)L + 1 > caps) caps *= 2; RS = realloc(RS, caps); }
+        size_t need_rs = ((ns + (size_t)L + 3) >> 1);
+        if (need_rs > caps) { while (need_rs > caps) caps *= 2; RS = realloc(RS, caps); }
         if (NRR == capr) { capr *= 2; RR = realloc(RR, capr * sizeof(RRec)); }
         if (!RS || !RR) { fprintf(stderr, "awv: out of memory while loading the reads\n"); return 2; }
         int ql = 0; if (qual) while (qual[ql] && qual[ql] != '\n' && qual[ql] != '\t') ql++;
-        for (int i = 0; i < L; i++) RS[ns + (size_t)i] = (uint8_t)code[(unsigned char)seq[i]] | ((qual && ql >= L && (uint8_t)qual[i] < 33 + QMIN) ? 8 : 0);
-        RR[NRR++] = (RRec){ ns, pair, (uint16_t)L, (uint8_t)mate }; ns += (size_t)L;
+        for (int i = 0; i < L; i++) rs_append(ns + (size_t)i, (uint8_t)code[(unsigned char)seq[i]] | ((qual && ql >= L && (uint8_t)qual[i] < 33 + QMIN) ? 8 : 0));
+        RR[NRR++] = (RRec){ ns, (int64_t)pair, (uint16_t)L, (uint8_t)mate }; ns += (size_t)L;
     }
     if (fr != stdin) fclose(fr);
     free(line);
+    { uint8_t *rs_fit = realloc(RS, ((ns + 3) >> 1) ? ((ns + 3) >> 1) : 1); if (rs_fit) RS = rs_fit; }
+    { RRec *rr_fit = realloc(RR, (NRR ? NRR : 1) * sizeof(RRec)); if (rr_fit) RR = rr_fit; }
     fprintf(stderr, "awv: %zu reads, %d genes, %d threads%s\n", NRR, njobs, nt, dual_mode ? " (strict+tolerant)" : "");
     if (nt > njobs) nt = njobs;
     pthread_t *th = malloc(sizeof(pthread_t) * (size_t)(nt > 0 ? nt : 1));

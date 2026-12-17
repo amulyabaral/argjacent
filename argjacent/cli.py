@@ -493,8 +493,13 @@ def run(a, bins, genes, tmp):
     t1 = time.time()
     cands, mst = {}, {}
     kept = int(st.get("kept_reads", "0") or 0)
-    # awx holds the kept reads (a byte per base), 16 bytes per read and an index of 14 bytes per 8 bases of read
-    need = kept * (float(st.get("read_len_mean", "150") or 150) * (1 + 14.0 / 8) + 16 + 28) / 1048576.0 + 100
+    mean_rl = float(st.get("read_len_mean", "150") or 150)
+    # awx holds 4-bit packed reads (0.5 B/base), 10 B/read, and a 10-byte index entry per SAMP bases of read (+ 64 MB bucket table)
+    awx_samp = None
+    need = kept * (mean_rl * (0.5 + 10.0 / 8.0) + 10.0) / 1048576.0 + 160.0
+    if budget and need > 0.85 * budget:
+        awx_samp = 16
+        need = kept * (mean_rl * (0.5 + 10.0 / 16.0) + 10.0) / 1048576.0 + 160.0
     if budget and need > budget:
         print("  note: this step holds all reads kept near the genes and an index of them: about %.1f GB here, more than the "
               "%.1f GB the run was given (--max-mem)" % (need / 1024.0, budget / 1024.0))
@@ -503,7 +508,7 @@ def run(a, bins, genes, tmp):
         pipeline.write_seeds(genes, present, seeds)
         with open(log_path, "a") as log:
             log.write("\n")
-            rc = pipeline.propose(bins["awx"], seeds, os.path.join(tmp, "x"), reads, a.max_paths, a.flank, a.threads, log)
+            rc = pipeline.propose(bins["awx"], seeds, os.path.join(tmp, "x"), reads, a.max_paths, a.flank, a.threads, log, samp=awx_samp)
         if rc != 0:
             fail("awx stopped with an error (exit %d%s). See %s" % (
                 rc, ": out of memory? It holds all reads kept near the genes" if rc < 0 or rc == 137 else "", log_path))

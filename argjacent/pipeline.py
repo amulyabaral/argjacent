@@ -39,10 +39,11 @@ def write_seeds(genes, present, path):
             f.write(">%d|right|%d\n%s\n>%d|left|%d\n%s\n" % (i, g, s[-g:], i, g, s[:g].translate(COMP)[::-1]))
 
 
-def propose(awx, seeds, prefix, reads, max_cands, flank, threads, log, stdin=None):
+def propose(awx, seeds, prefix, reads, max_cands, flank, threads, log, stdin=None, samp=None):
     """run awx; writes PREFIX.r0.fa, PREFIX.r0.tsv, PREFIX.r300.fa, PREFIX.r300.tsv -> exit status"""
     extra = shlex.split(os.environ["ARGJ_AWX_EXTRA"]) if os.environ.get("ARGJ_AWX_EXTRA") else []
-    cmd = [awx, "-c", str(max_cands), "-D", str(flank), "-r", "0,%d" % REDO, "-t", str(threads)] + extra + [seeds, prefix, reads]
+    s_arg = ["-S", str(samp)] if samp else []
+    cmd = [awx, "-c", str(max_cands), "-D", str(flank), "-r", "0,%d" % REDO, "-t", str(threads)] + s_arg + extra + [seeds, prefix, reads]
     log.write("command: %s\n" % " ".join(cmd))
     log.flush()
     return subprocess.call(cmd, stderr=log, stdin=stdin)
