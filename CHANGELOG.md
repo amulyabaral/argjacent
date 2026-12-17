@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.6.0 (2026-11-27)
+## 0.6.0 (2026-12-17)
 
-Low-coverage sensitivity upgrades (`2.5x-10x`) across the minimizer scout (`aw`), exact read extender (`awx`), and flank verifier (`verify.py`), while preserving `< 0.5%` primary certified chimera rates and multi-copy repeat-wall abstention.
+Low-coverage sensitivity upgrades (`2.5x-10x`), major `awx`/`awv` memory reductions, and global HPC benchmarking upgrades across the minimizer scout (`aw`), exact read extender (`awx`), and flank verifier (`verify.py`), while preserving `< 0.5%` primary certified chimera rates and multi-copy repeat-wall abstention.
 
 New
 - **Two-stage saturating Bloom pre-pass & denser `-k 21 -w 11` CLI default (`src/aw.c`, `argjacent/cli.py`):** `pass0` records `>= 2x` minimizer sightings before freeing `bloom1` prior to `pass1`, eliminating first-read link loss on `2x` anchors without increasing peak graph RAM; gene-seed minimizers are pre-inserted into `bloom` before `pass0`, optional `-H <hops>` recruits singleton frontier anchors at non-capped dead ends, and the Python CLI defaults to `-k 21 -w 11` (`1.75x` denser anchors with zero `1x` error-node pollution).
@@ -10,8 +10,15 @@ New
 - **Multi-tier `FR` mate, sub-`21bp` mate-stepping bridge, `1-bp` backward `K=31`, & `K2 = 16` tip rescue (`src/awx.c`):** when exact extension stalls (`tot3 < 1`, `-R 3` default), rescues (1) concordant `FR` mates (`ov >= 10 bp`), (2) **sub-`21bp` mate-stepping bridges (`ov_s = 6..30 bp`)** where an intermediate read bridges `s`'s tip (`>= 6` exact high-Q bases) and overlaps a placed upstream read's downstream mate by `>= 35 bp` (`<= 1` mismatch via `K=31` `ix`), (3) phase-complete `1-bp`-step backward `K=31` probes (`back = 1..48`, requiring `>= 2` unanimous reads for tip mismatches), and (4) `0`-mismatch `K2 = 16` read-tip overlaps (`SAMP = 4`), plus low-depth isolated-error active-read retention (`chk_iso`) and junk/adapter tail filtering (`has_junk_tail`).
 - **Rule U mate-bridged low-coverage certification & short-repeat/fork guards (`argjacent/verify.py`):** certifies low-depth (`d0_u <= 20x`) single-context positions `x >= g` backed by `>= 1` concordant spanning pair (`UMARG = 20`, `U_TG_MIN = 1`) while enforcing zero non-allele entering reads, zero non-patch leaving reads, same-side candidate divergence truncation (`_cand_fork_limits`), event-gated deep-gene anchoring (`st <= g - 175` when `gene_in_ev >= 1`), asymmetric upstream pair bridging (`pspan_deep`) near raw event pairs (`>= 2` within `±75 bp`), and 41-bp + 200-bp moving-average depth ceilings.
 
+Improved
+- **Halved `awx`/`awv` read RAM, 10-byte index entries, and adaptive `-S 16` fallback (`src/awx.c`, `src/awv.c`, `argjacent/cli.py`, `argjacent/pipeline.py`):** stores recruited reads in 4-bit nibble-packed buffers (`0.5 B/base`), shrinks `awx` main K-mer index entries from 14 to 10 bytes by packing bucket-relative 38-bit K-mer remainders with 10-bit offsets, shrinks read/record allocations to exact size before building the K-mer index, and automatically passes `-S 16` to `awx` when estimated memory exceeds 85% of `--max-mem`.
+- **Global One Health HPC runner & annotation upgrades (`hpc/run_global_local.py`, `hpc/annotate_flanks.py`, `hpc/fetch_global_manifest.py`):** adds `srapath` S3 URL resolution, parallel HTTP range downloads, `gzip -t` integrity validation, `fastp -z 1` fast scratch compression, cohort checkpointing, relaxed ENA manifest pre-filtering, and fast `minimap2` all-vs-all HGT clustering.
+
 Fixed
 - **Terminal gene-end paralog hijack guard (`argjacent/pipeline.py`, `argjacent/cli.py`):** rejects `redo = 300` sample-end replacements when mismatches crowd near the gene boundary (`> 15` in the terminal 100 bp or `> 9` in the terminal 30 bp), preventing C/N-terminal paralog or co-occurring allele hijacks while retaining uniform `~90%`-identity orthologs.
+
+Validation
+- **1,160-metagenome Global One Health ENA `metaSPAdes` audit (`9.40 Tbp`, 5 biomes, 82 countries, 135 BioProjects):** `0` failures (`median 238.9 s`, `5.05 GB` RAM across `860` ARG-positive metagenomes); `14,819` certified `>= 1 kb` flanks (`13,435` sides, `98.53%` [`6,690/6,790`] overlap identity concordance with `metaSPAdes`, `4.56x` more within-sample multi-context sides, `6.03x` more *IS26* and `9.17x` more *IS15* linkages vs `1:1` single-copy *ISSag10* control, and `487` vector-free cross-biome HGT clusters).
 
 ## 0.5.1 (2026-11-25)
 

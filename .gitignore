@@ -30,6 +30,7 @@ global_run/
 .DS_Store
 *.swp
 *~
+Rplots.pdf
 
 # Local-only drafts, archives, raw benchmark outputs, and internal notes
 archive/
