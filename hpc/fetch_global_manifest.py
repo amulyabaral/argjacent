@@ -481,13 +481,8 @@ def main():
     if not single_by_run:
         sys.exit("No 1-to-1 single-run assemblies matched the query.")
 
-    # Pre-filter obvious analysis-level criteria BEFORE batch-querying read_run (cuts ENA API calls 3-5x!)
-    if args.require_country:
-        # Keep rows whose analysis record already has a country OR blank (read_run may still fill country,
-        # unless > 60% already have country in analysis table; drop explicit 'missing'/'not collected')
-        n_with_c = sum(1 for r in single_by_run.values() if clean_country(r.get("country")))
-        if n_with_c >= 0.5 * len(single_by_run):
-            single_by_run = {ra: r for ra, r in single_by_run.items() if clean_country(r.get("country"))}
+    # Pre-filter only explicit 'missing'/'not collected' country strings; keep blank analysis.country
+    # because ENA frequently stores country on read_run while leaving analysis.country empty.
     if args.min_study_samples > 1:
         st_cnt = collections.Counter(r.get("study_accession", "").strip() for r in single_by_run.values())
         single_by_run = {
@@ -495,11 +490,11 @@ def main():
             if st_cnt[r.get("study_accession", "").strip()] >= args.min_study_samples
         }
 
-    # If stratifying with --per-biome and --max-per-study, cap oversized studies at 6x headroom
-    # before fetching read_run so giant 2,000-sample gut studies don't burn 50 unnecessary API chunks
-    if args.per_biome > 0 and len(single_by_run) > 2500:
+    # Cap only truly massive single BioProjects (>500 runs) before read_run lookup so multi-country
+    # wastewater/livestock/ocean surveys are never prematurely truncated.
+    if args.per_biome > 0 and len(single_by_run) > 5000:
         rng_pre = random.Random(args.seed)
-        cap_study = max(args.max_per_study * 6, 40) if args.max_per_study > 0 else max(args.per_biome * 2, 120)
+        cap_study = max(args.max_per_study * 12, 250) if args.max_per_study > 0 else max(args.per_biome * 2, 300)
         by_st_pre = collections.defaultdict(list)
         for ra, r in sorted(single_by_run.items()):
             by_st_pre[r.get("study_accession", "").strip()].append((ra, r))
@@ -510,7 +505,7 @@ def main():
                 items = items[:cap_study]
             for ra, r in items:
                 trimmed[ra] = r
-        sys.stderr.write(f"      Pre-trimmed oversized studies before read_run lookup: {len(single_by_run):,} -> {len(trimmed):,} runs.\n")
+        sys.stderr.write(f"      Pre-trimmed giant (>={cap_study}) studies before read_run lookup: {len(single_by_run):,} -> {len(trimmed):,} runs.\n")
         single_by_run = trimmed
 
     run_meta = fetch_read_runs(sorted(single_by_run), chunk_size=120, workers=min(args.workers, 3))

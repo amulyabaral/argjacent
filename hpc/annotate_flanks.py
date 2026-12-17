@@ -740,8 +740,51 @@ def run_hgt_clustering(records, exclude_ids, min_len, min_id, min_cov, threads, 
     eligible = [(fid, seq) for fid, _, seq in records if fid not in exclude_ids and len(seq) >= min_len]
     if not eligible:
         return {}
+    eligible.sort(key=lambda x: (-len(x[1]), x[0]))
     in_fa = os.path.join(tmp_dir, "hgt_in.fa")
     write_fasta(eligible, in_fa)
+
+    if shutil.which("minimap2"):
+        paf = os.path.join(tmp_dir, "hgt.paf")
+        preset = "asm5" if min_id >= 0.95 else "asm20"
+        with open(paf, "w") as out_fh:
+            subprocess.run(
+                ["minimap2", "-c", "-x", preset, "-X", "-t", str(threads), in_fa, in_fa],
+                stdout=out_fh, stderr=subprocess.DEVNULL, check=True,
+            )
+        adj = collections.defaultdict(set)
+        with open(paf) as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                p = line.rstrip("\n").split("\t")
+                q, qlen, qs0, qe0 = p[0], int(p[1]), int(p[2]), int(p[3])
+                t, tlen, ts0, te0 = p[5], int(p[6]), int(p[7]), int(p[8])
+                nmatch, blen = int(p[9]), int(p[10])
+                if blen <= 0:
+                    continue
+                pid = nmatch / blen
+                qcov = (qe0 - qs0) / max(1, qlen)
+                tcov = (te0 - ts0) / max(1, tlen)
+                if pid >= min_id and qcov >= min_cov and tcov >= min_cov:
+                    adj[q].add(t)
+                    adj[t].add(q)
+        reps = []
+        fid_to_cid = {}
+        for fid, _ in eligible:
+            nb = adj.get(fid)
+            placed = False
+            if nb:
+                for rep_fid, cid in reps:
+                    if rep_fid in nb:
+                        fid_to_cid[fid] = cid
+                        placed = True
+                        break
+            if not placed:
+                cid = f"HGT_{len(reps) + 1:05d}"
+                reps.append((fid, cid))
+                fid_to_cid[fid] = cid
+        return fid_to_cid
 
     if shutil.which("mmseqs"):
         pref = os.path.join(tmp_dir, "hgt_cl")

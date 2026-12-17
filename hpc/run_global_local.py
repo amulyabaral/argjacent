@@ -98,9 +98,100 @@ def free_gb(path):
     return shutil.disk_usage(path).free / (1024 ** 3)
 
 
+def resolve_s3_sra_url(run_acc, env):
+    """Resolve exact AWS S3 SRA Open Data URL via srapath (handles versioned .1 objects & ERR/DRR/SRR)."""
+    sp = shutil.which("srapath", path=env["PATH"])
+    if sp:
+        try:
+            r = subprocess.run([sp, run_acc], env=env, capture_output=True, text=True, timeout=15)
+            for line in r.stdout.splitlines():
+                u = line.strip()
+                if u.startswith("https://") and "amazonaws.com" in u:
+                    return u
+        except Exception:
+            pass
+    return f"https://sra-pub-run-odp.s3.amazonaws.com/sra/{run_acc}/{run_acc}"
+
+
+def download_s3_parallel(url, dst, env, jobs=6, chunk_mb=32):
+    """Download an AWS S3 object using parallel HTTP range requests for high throughput."""
+    hdr = subprocess.run(
+        ["curl", "-sSIL", "--connect-timeout", "15", "--max-time", "30", url],
+        env=env, capture_output=True, text=True,
+    )
+    if hdr.returncode != 0:
+        raise subprocess.CalledProcessError(hdr.returncode, ["curl", "-I", url])
+    size = 0
+    status_code = 0
+    for line in hdr.stdout.splitlines():
+        low = line.lower()
+        if low.startswith("http/"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                status_code = int(parts[1])
+        elif low.startswith("content-length:"):
+            val = line.split(":", 1)[1].strip()
+            if val.isdigit():
+                size = int(val)
+    if status_code >= 400 or size <= 0:
+        raise RuntimeError(f"S3 HEAD {status_code} (size={size}) for {url}")
+
+    chunk = chunk_mb << 20
+    if size <= chunk:
+        # Small object: single-stream fetch
+        tmp = dst + ".part"
+        subprocess.run(
+            ["curl", "-fL", "--retry", "3", "--connect-timeout", "20", "--max-time", "600", "-sS", "-o", tmp, url],
+            env=env, check=True,
+        )
+        os.replace(tmp, dst)
+        return
+
+    pdir = dst + ".parts"
+    shutil.rmtree(pdir, ignore_errors=True)
+    os.makedirs(pdir, exist_ok=True)
+    n_chunks = (size + chunk - 1) // chunk
+    ranges = [(i, i * chunk, min(size, (i + 1) * chunk) - 1) for i in range(n_chunks)]
+
+    def _fetch_one(item):
+        idx, lo, hi = item
+        part_p = os.path.join(pdir, f"{idx:05d}")
+        want = hi - lo + 1
+        for att in range(5):
+            rc = subprocess.run(
+                [
+                    "curl", "-fL", "-sS", "--connect-timeout", "15", "--max-time", "600",
+                    "-r", f"{lo}-{hi}", "-o", part_p + ".tmp", url,
+                ],
+                env=env,
+            ).returncode
+            if rc == 0 and os.path.isfile(part_p + ".tmp") and os.path.getsize(part_p + ".tmp") == want:
+                os.replace(part_p + ".tmp", part_p)
+                return
+            time.sleep(2 * (att + 1))
+        raise RuntimeError(f"Failed S3 range chunk {idx}/{n_chunks} for {url}")
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, n_chunks)) as ex:
+            list(ex.map(_fetch_one, ranges))
+        tmp = dst + ".part"
+        with open(tmp, "wb") as out_fh:
+            for i in range(n_chunks):
+                with open(os.path.join(pdir, f"{i:05d}"), "rb") as in_fh:
+                    shutil.copyfileobj(in_fh, out_fh, length=16 << 20)
+        if os.path.getsize(tmp) != size:
+            raise RuntimeError(f"Joined S3 size mismatch ({os.path.getsize(tmp)} != {size})")
+        os.replace(tmp, dst)
+    finally:
+        shutil.rmtree(pdir, ignore_errors=True)
+
+
 def download_file(url, dst, env, max_attempts=6):
     if os.path.isfile(url):
         shutil.copy2(url, dst)
+        return
+    if "amazonaws.com/" in url:
+        download_s3_parallel(url, dst, env, jobs=6, chunk_mb=32)
         return
     tmp = dst + ".part"
     is_ena = "ftp.sra.ebi.ac.uk/" in url
@@ -119,27 +210,48 @@ def download_file(url, dst, env, max_attempts=6):
                 "--retry", "2" if is_https_ena else "4",
                 "--retry-delay", "5", "--retry-all-errors",
                 "--connect-timeout", "10" if is_https_ena else "30",
-                "--speed-limit", "10000", "--speed-time", "60",
+                "--speed-limit", "5000", "--speed-time", "120",
                 "--max-time", "3600", "-sS", "-o", tmp, u,
             ]
             if is_ena:
                 with ENA_SEM:
                     res = subprocess.run(cmd, env=env)
-                    time.sleep(1.0)
+                    time.sleep(0.5)
             else:
                 res = subprocess.run(cmd, env=env)
             if res.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
+                if dst.endswith(".gz"):
+                    gz_ok = subprocess.run(
+                        ["gzip", "-t", tmp],
+                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    ).returncode == 0
+                    if not gz_ok:
+                        os.remove(tmp)
+                        last_err = RuntimeError(f"Corrupt gzip download for {u}; retrying from byte 0")
+                        continue
                 os.replace(tmp, dst)
                 return
-            # Fast-fail 404 on S3 mirror so caller can fall back immediately
             if not is_ena and res.returncode == 22:
-                shutil.rmtree(tmp, ignore_errors=True)
                 if os.path.exists(tmp):
                     os.remove(tmp)
                 raise subprocess.CalledProcessError(res.returncode, cmd)
             last_err = subprocess.CalledProcessError(res.returncode, cmd)
         time.sleep(min(90, 15 * (attempt + 1)))
     raise last_err
+
+
+def run_checked(cmd, env, err_path):
+    with open(err_path, "w") as err_fh:
+        rc = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=err_fh).returncode
+    if rc != 0:
+        detail = ""
+        try:
+            txt = open(err_path, errors="replace").read().strip()
+            if txt:
+                detail = " | stderr: " + " ".join(txt.splitlines()[-4:])[-320:]
+        except Exception:
+            pass
+        raise RuntimeError(f"Command {cmd[0]} exited with status {rc}{detail}")
 
 
 def extract_kma_genes(res_p, fsa_p, out_p, min_id, min_cov, ref_fa):
@@ -194,9 +306,9 @@ def stage_sample(row, scratch_root, out_dir, args, env):
     shutil.rmtree(s_tmp, ignore_errors=True)
     os.makedirs(s_tmp, exist_ok=True)
 
-    # Wait if disk free space is below safety floor
+    # Wait if disk free space is below safety floor (pauses prefetch while fasterq-dump expands active sample)
     est_gb = float(row.get("fastq_gb") or 5.0)
-    while free_gb(out_dir) - est_gb < args.min_free_gb and free_gb(out_dir) < args.min_free_gb + 12.0:
+    while free_gb(out_dir) - est_gb < args.min_free_gb:
         time.sleep(3.0)
 
     t0 = time.time()
@@ -209,7 +321,7 @@ def stage_sample(row, scratch_root, out_dir, args, env):
     fqdump = shutil.which("fasterq-dump", path=env["PATH"])
     used_s3 = False
     if fqdump and not args.no_s3 and run_acc.startswith(("SRR", "ERR", "DRR")):
-        s3_url = f"https://sra-pub-run-odp.s3.amazonaws.com/sra/{run_acc}/{run_acc}"
+        s3_url = resolve_s3_sra_url(run_acc, env)
         cand_sra = os.path.join(s_tmp, f"{sid}.sra")
         try:
             download_file(s3_url, cand_sra, env, max_attempts=3)
@@ -297,18 +409,21 @@ def process_staged(staged, out_dir, kma_db, kma_ref_fa, shared_genes, args, env)
                 download_file(staged["r1_url"], r1, env)
                 download_file(staged["r2_url"], r2, env)
 
-        # 1. Optional fastp trimming (plain .fq avoids 4-5x redundant gzip/gunzip CPU across fastp -> kma -> aw; deleted right after argjacent)
+        err_log = os.path.join(s_tmp, "step.err")
+
+        # 1. Optional fastp trimming (-z 1 fast gzip keeps scratch ~4.5x smaller so 20 Gbp runs never hit ENOSPC)
         if not args.skip_fastp and shutil.which("fastp", path=env["PATH"]):
-            tr1 = os.path.join(s_tmp, f"{sid}_trim_1.fq")
-            tr2 = os.path.join(s_tmp, f"{sid}_trim_2.fq")
-            subprocess.run(
+            tr1 = os.path.join(s_tmp, f"{sid}_trim_1.fq.gz")
+            tr2 = os.path.join(s_tmp, f"{sid}_trim_2.fq.gz")
+            run_checked(
                 [
                     "fastp", "-i", r1, "-I", r2, "-o", tr1, "-O", tr2,
+                    "-z", "1",
                     "--detect_adapter_for_pe", "-q", "20", "-l", "80",
                     "-w", str(args.threads),
                     "-j", f"{local_pre}.fastp.json", "-h", "/dev/null",
                 ],
-                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                env, err_log,
             )
             os.remove(r1)
             os.remove(r2)
@@ -318,9 +433,9 @@ def process_staged(staged, out_dir, kma_db, kma_ref_fa, shared_genes, args, env)
         n_genes = -1
         if kma_db:
             kma_pre = os.path.join(s_tmp, "kma_out")
-            subprocess.run(
+            run_checked(
                 ["kma", "-ipe", r1, r2, "-o", kma_pre, "-t_db", kma_db, "-t", str(args.threads), "-1t1", "-cge", "-ef", "-nf"],
-                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                env, err_log,
             )
             genes_fa = os.path.join(s_tmp, f"{sid}.genes.fa")
             n_genes = extract_kma_genes(
@@ -366,8 +481,11 @@ def process_staged(staged, out_dir, kma_db, kma_ref_fa, shared_genes, args, env)
         ]
         if args.extra_args:
             cmd.extend(args.extra_args.split())
-        subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        run_checked(cmd, env, err_log)
         argj_s = time.time() - t_a0
+        if os.path.isfile(f"{local_pre}.log"):
+            with open(f"{local_pre}.log", "a") as lfh:
+                lfh.write(f"\nDone in {argj_s:.1f} s.\n")
         for p in (r1, r2):
             if os.path.exists(p):
                 os.remove(p)
@@ -383,26 +501,26 @@ def process_staged(staged, out_dir, kma_db, kma_ref_fa, shared_genes, args, env)
             has_asm_flanks = True
         elif staged["asm"] and os.path.isfile(staged["asm"]):
             t_m0 = time.time()
-            subprocess.run(
+            run_checked(
                 [
                     sys.executable, os.path.join(HPC_DIR, "extract_assembly_flanks.py"),
                     "-g", active_genes, "-c", staged["asm"], "-o", local_pre,
                     "-D", str(args.flank_bp), "--aligner", args.asm_aligner,
                     "-t", str(args.threads), "--source-label", staged["asm_label"],
                 ],
-                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                env, err_log,
             )
             os.remove(staged["asm"])
             has_asm_flanks = True
         if has_asm_flanks:
-            subprocess.run(
+            run_checked(
                 [
                     sys.executable, os.path.join(HPC_DIR, "compare_argjacent_vs_assembly.py"),
                     "--argj-json", f"{local_pre}.flanks.json",
                     "--asm-json", f"{local_pre}.asm_flanks.json",
                     "--sample", sid, "-o", f"{local_pre}.cmp",
                 ],
-                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                env, err_log,
             )
             asm_s = time.time() - t_m0
             if os.path.isfile(f"{local_pre}.cmp_summary.tsv"):
@@ -564,11 +682,13 @@ def main():
         sys.exit("ERROR: provide --db-env, --kma-db, or --genes.")
 
     os.makedirs(args.out, exist_ok=True)
-    lock_fh = open(os.path.join(args.out, ".runner.lock"), "w")
+    lock_fh = open(os.path.join(args.out, ".runner.lock"), "a+")
     try:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit(f"ERROR: another run_global_local.py instance is already active on {args.out}")
+    lock_fh.seek(0)
+    lock_fh.truncate()
     lock_fh.write(f"{os.getpid()}\n")
     lock_fh.flush()
 
@@ -673,7 +793,7 @@ def main():
                     flush=True,
                 )
                 if args.checkpoint_every > 0 and ok_this_run % args.checkpoint_every == 0:
-                    run_post_analysis(args.manifest, args.out, db_vals, args, env, run_cohort=False, run_annotate=True)
+                    run_post_analysis(args.manifest, args.out, db_vals, args, env, run_cohort=True, run_annotate=True)
             except Exception as e:
                 done_n += 1
                 print(f"[{done_n:>3d}/{len(rows)}] {sid} ({biome}) PROCESS FAILED: {e}", flush=True)
